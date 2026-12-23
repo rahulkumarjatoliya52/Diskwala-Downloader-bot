@@ -1,7 +1,6 @@
 import os
 import re
 import sys
-import time
 import asyncio
 import logging
 import requests
@@ -15,15 +14,16 @@ from telegram.ext import (
     filters,
 )
 
-# ----------------- CONFIGURATION -----------------
+# ----------------- LOGGING CONFIG -----------------
 logging.basicConfig(
     format="%(asctime)s - %(name)s - %(levelname)s - %(message)s", level=logging.INFO
 )
 logger = logging.getLogger(__name__)
 
+# ----------------- ENVIRONMENT VARIABLES -----------------
 TELEGRAM_BOT_TOKEN = os.getenv("BOT_TOKEN")
-DISKWALA_AUTH_TOKEN = os.getenv("DISKWALA_AUTH_TOKEN", None) # Optional Bearer token
-PORT = int(os.getenv("PORT", 8080))
+DISKWALA_AUTH_TOKEN = os.getenv("DISKWALA_AUTH_TOKEN", None)
+PORT = int(os.getenv("PORT", 10000))
 
 if not TELEGRAM_BOT_TOKEN:
     logger.error("BOT_TOKEN environment variable not set!")
@@ -33,7 +33,7 @@ DOWNLOAD_DIR = "downloads"
 os.makedirs(DOWNLOAD_DIR, exist_ok=True)
 
 
-# ----------------- DISKWALA CLIENT -----------------
+# ----------------- DISKWALA API CLIENT -----------------
 class DiskwalaAPI:
     API_V2_BASE = "https://api.diskwala.com/api/v2/android/"
     API_V1_BASE = "https://api.diskwala.com/api/v1/"
@@ -96,17 +96,17 @@ class DiskwalaAPI:
                     if stream_url:
                         return {"stream_url": stream_url, "filename": filename}
             except Exception as e:
-                logger.warning(f"Error querying {url}: {e}")
+                logger.warning(f"Failed query to {url}: {e}")
                 continue
         return {}
 
 
-# ----------------- TELEGRAM BOT HANDLERS -----------------
+# ----------------- TELEGRAM HANDLERS -----------------
 async def start_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     welcome_text = (
         "👋 **Welcome to Diskwala Video Downloader Bot!**\n\n"
         "Send me any Diskwala video link or File ID, and I will download it directly "
-        "from the server and send it back to you."
+        "and send the file here."
     )
     await update.message.reply_text(welcome_text, parse_mode="Markdown")
 
@@ -119,30 +119,27 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     status_msg = await update.message.reply_text("🔍 Resolving video details from Diskwala...")
 
     file_id = DiskwalaAPI.extract_file_id(text)
+    loop = asyncio.get_running_loop()
     
-    # Run network I/O in threadpool to prevent blocking the async event loop
-    loop = asyncio.get_event_loop()
     meta = await loop.run_in_executor(None, DiskwalaAPI.resolve_stream, file_id)
 
     if not meta or not meta.get("stream_url"):
         await status_msg.edit_text(
             "❌ **Failed to resolve stream.**\n"
-            "The link might be private, deleted, or require signature authentication."
+            "The link might be private, deleted, or requires account authentication."
         )
         return
 
     stream_url = meta["stream_url"]
     filename = meta["filename"]
-    # Sanitize filename
     clean_filename = re.sub(r'[\\/*?:"<>|]', "", filename)
     file_path = os.path.join(DOWNLOAD_DIR, clean_filename)
 
     await status_msg.edit_text(f"⏳ Downloading: `{clean_filename}`\nPlease wait...", parse_mode="Markdown")
 
-    # Download file stream
     def download_worker():
         headers = DiskwalaAPI.get_headers()
-        with requests.get(stream_url, headers=headers, stream=True, timeout=20) as r:
+        with requests.get(stream_url, headers=headers, stream=True, timeout=25) as r:
             r.raise_for_status()
             with open(file_path, "wb") as f:
                 for chunk in r.iter_content(chunk_size=1024 * 1024):
@@ -158,12 +155,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     file_size_mb = os.path.getsize(file_path) / (1024 * 1024)
 
-    # Standard Telegram Bots have a 50MB upload limit via Bot API
+    # Telegram standard bot upload limit is 50MB
     if file_size_mb > 50:
         await status_msg.edit_text(
             f"⚠️ **File is too large ({file_size_mb:.2f} MB)**.\n"
-            f"Telegram Bot API limits file uploads to 50MB.\n\n"
-            f"🔗 **Direct Link:** [Click to Download]({stream_url})",
+            f"Telegram Bot API limit is 50MB.\n\n"
+            f"🔗 **Direct Stream Link:** [Click to Download]({stream_url})",
             parse_mode="Markdown"
         )
         if os.path.exists(file_path):
@@ -184,16 +181,15 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await status_msg.delete()
     except Exception as e:
         logger.error(f"Upload failed: {e}")
-        await status_msg.edit_text("❌ Failed to upload the video file to Telegram.")
+        await status_msg.edit_text("❌ Failed to send video.")
     finally:
-        # Cleanup file from Render ephemeral disk
         if os.path.exists(file_path):
             os.remove(file_path)
 
 
-# ----------------- HTTP SERVER FOR RENDER -----------------
+# ----------------- DUMMY HTTP SERVER FOR RENDER HEALTH CHECK -----------------
 async def health_check(request):
-    return web.Response(text="Bot is running!")
+    return web.Response(text="Diskwala Bot is live and healthy!")
 
 async def start_web_server():
     app = web.Application()
@@ -203,28 +199,26 @@ async def start_web_server():
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
-    logger.info(f"Render HTTP dummy health check server listening on port {PORT}")
+    logger.info(f"Render HTTP health check server running on port {PORT}")
 
 
 # ----------------- MAIN RUNNER -----------------
 async def main():
-    # 1. Start Render HTTP keep-alive server
+    # 1. Start HTTP Server for Render keep-alive
     await start_web_server()
 
-    # 2. Build Telegram Bot
-    application = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
-    application.add_handler(CommandHandler("start", start_command))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
+    # 2. Build and run Telegram Application
+    bot_app = ApplicationBuilder().token(TELEGRAM_BOT_TOKEN).build()
+    bot_app.add_handler(CommandHandler("start", start_command))
+    bot_app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
-    # 3. Start Long Polling
-    logger.info("Starting Telegram Bot Polling...")
-    await application.initialize()
-    await application.start()
-    await application.updater.start_polling()
-
-    # Keep loop running
-    while True:
-        await asyncio.sleep(3600)
+    async with bot_app:
+        await bot_app.start()
+        await bot_app.updater.start_polling()
+        logger.info("Bot Polling successfully started.")
+        
+        # Keep process alive
+        await asyncio.Event().wait()
 
 if __name__ == "__main__":
     asyncio.run(main())
