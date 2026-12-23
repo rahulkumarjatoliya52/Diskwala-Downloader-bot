@@ -1,0 +1,4 @@
+python-telegram-bot[job-queue]==20.8
+aiohttp==3.9.3
+requests==2.31.0
+tqdm==4.66.2
